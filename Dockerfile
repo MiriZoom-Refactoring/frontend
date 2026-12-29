@@ -1,4 +1,5 @@
-FROM node:24-alpine AS build
+# 빌드 결과물은 CPU 종류와 무관해 빌드 서버에서 한 번만 만듭니다.
+FROM --platform=$BUILDPLATFORM node:24-alpine AS build
 WORKDIR /app
 
 ARG VITE_API_BASE_URL=/api

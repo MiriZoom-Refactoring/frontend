@@ -4,20 +4,34 @@ pipeline {
     options {
         skipDefaultCheckout(true)
         disableConcurrentBuilds()
-        timeout(time: 30, unit: 'MINUTES')
+        timeout(time: 60, unit: 'MINUTES')
         timestamps()
     }
 
     environment {
         IMAGE_NAME = 'wosyh18/mirizoom-frontend'
-        REPOSITORY_URL = 'https://github.com/KB-IT-s-your-life-PJT-23-4/frontend.git'
+        REPOSITORY_URL = 'https://github.com/MiriZoom-Refactoring/frontend.git'
         VITE_API_BASE_URL = '/api'
+        BUILDX_CONFIG = "${JENKINS_HOME}/.buildx"
+        BUILDER_NAME = 'mirizoom'
+    }
+
+    parameters {
+        booleanParam(
+            name: 'DEPLOY_EC2',
+            defaultValue: false,
+            description: '기존 EC2(Docker Compose)에도 배포'
+        )
     }
 
     stages {
         stage('Checkout') {
             steps {
                 checkout scm
+                script {
+                    // Jenkins를 새로 만들어 빌드 번호가 1로 돌아가도 기존 태그를 덮어쓰지 않습니다.
+                    env.IMAGE_TAG = "${env.BUILD_NUMBER}-${sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()}"
+                }
             }
         }
 
@@ -34,7 +48,7 @@ pipeline {
 
                     echo "Repository: ${REPOSITORY_URL}"
                     echo "Commit: $(git rev-parse HEAD)"
-                    echo "Image: ${IMAGE_NAME}:${BUILD_NUMBER}"
+                    echo "Image: ${IMAGE_NAME}:${IMAGE_TAG}"
                     echo "API base URL: ${VITE_API_BASE_URL}"
                 '''
             }
@@ -42,9 +56,29 @@ pipeline {
 
         // 현재 package.json의 npm test는 실제 테스트가 아닙니다.
         // Vitest 설정 후 Docker 이미지 빌드 전에 Test stage를 추가해야 합니다.
-        stage('Build Image') {
+        stage('Prepare Builder') {
+            steps {
+                sh '''
+                    set -eu
+
+                    # EC2(x86)에서 arm64 이미지를 빌드하기 위한 에뮬레이터. 재부팅하면 사라져 매번 등록합니다.
+                    docker run --privileged --rm tonistiigi/binfmt --install arm64
+
+                    docker buildx inspect "${BUILDER_NAME}" >/dev/null 2>&1 ||
+                        docker buildx create --name "${BUILDER_NAME}" --driver docker-container
+                    docker buildx inspect --bootstrap "${BUILDER_NAME}"
+                '''
+            }
+        }
+
+        stage('Build and Push Multi-Arch Image') {
             steps {
                 withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-credentials',
+                        usernameVariable: 'DOCKERHUB_USERNAME',
+                        passwordVariable: 'DOCKERHUB_TOKEN'
+                    ),
                     string(
                         credentialsId: 'mirizoom-kakao-js-key',
                         variable: 'VITE_KAKAO_JS_KEY'
@@ -59,46 +93,34 @@ pipeline {
                             exit 1
                         fi
 
-                        docker build \
-                            --pull \
-                            --build-arg VITE_API_BASE_URL="${VITE_API_BASE_URL}" \
-                            --build-arg VITE_KAKAO_JS_KEY="${VITE_KAKAO_JS_KEY}" \
-                            --tag "${IMAGE_NAME}:${BUILD_NUMBER}" \
-                            --tag "${IMAGE_NAME}:latest" \
-                            .
-                    '''
-                }
-            }
-        }
-
-        stage('Push Image to Docker Hub') {
-            steps {
-                withCredentials([
-                    usernamePassword(
-                        credentialsId: 'dockerhub-credentials',
-                        usernameVariable: 'DOCKERHUB_USERNAME',
-                        passwordVariable: 'DOCKERHUB_TOKEN'
-                    )
-                ]) {
-                    sh '''
-                        set -eu
-
-                        export DOCKER_CONFIG="${WORKSPACE}/.docker"
-                        mkdir -p "${DOCKER_CONFIG}"
+                        # 빌드 컨텍스트 밖에 두어 로그인 정보가 이미지에 들어가지 않게 합니다.
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "${DOCKER_CONFIG}"' EXIT
 
                         echo "${DOCKERHUB_TOKEN}" |
                             docker login \
                                 --username "${DOCKERHUB_USERNAME}" \
                                 --password-stdin
 
-                        docker push "${IMAGE_NAME}:${BUILD_NUMBER}"
-                        docker push "${IMAGE_NAME}:latest"
+                        docker buildx build \
+                            --builder "${BUILDER_NAME}" \
+                            --platform linux/amd64,linux/arm64 \
+                            --pull \
+                            --build-arg VITE_API_BASE_URL="${VITE_API_BASE_URL}" \
+                            --build-arg VITE_KAKAO_JS_KEY="${VITE_KAKAO_JS_KEY}" \
+                            --tag "${IMAGE_NAME}:${IMAGE_TAG}" \
+                            --tag "${IMAGE_NAME}:latest" \
+                            --push \
+                            .
                     '''
                 }
             }
         }
-        
-        stage('Trigger Deploy') {
+
+        stage('Trigger EC2 Deploy') {
+            when {
+                expression { params.DEPLOY_EC2 }
+            }
             steps {
                 build(
                     job: 'mirizoom-deploy',
@@ -106,7 +128,7 @@ pipeline {
                     propagate: false,
                     parameters: [
                         string(name: 'SERVICE', value: 'frontend'),
-                        string(name: 'IMAGE_TAG', value: "${BUILD_NUMBER}")
+                        string(name: 'IMAGE_TAG', value: "${IMAGE_TAG}")
                     ]
                 )
             }
@@ -115,7 +137,7 @@ pipeline {
 
     post {
         success {
-            echo "Frontend 이미지 Push 완료 및 배포 요청: ${IMAGE_NAME}:${BUILD_NUMBER}"
+            echo "Frontend 이미지 Push 완료: ${IMAGE_NAME}:${IMAGE_TAG}"
         }
 
         failure {
@@ -124,10 +146,7 @@ pipeline {
 
         always {
             sh '''
-                docker image rm \
-                    "${IMAGE_NAME}:${BUILD_NUMBER}" \
-                    "${IMAGE_NAME}:latest" \
-                    >/dev/null 2>&1 || true
+                docker buildx prune --builder "${BUILDER_NAME}" --force --keep-storage 4GB >/dev/null 2>&1 || true
             '''
 
             deleteDir()
